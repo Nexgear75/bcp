@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Copying or moving to a macOS SMB share (`smbfs`) no longer ends with
+  `cannot flush data to disk: Operation not supported (os error 45)` and exit code 1.
+  When a filesystem refuses `F_FULLFSYNC`, `bcp`/`bmv` fall back to `fsync`, and if that is
+  refused too (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOTTY`) the run continues. Real I/O
+  errors such as `EIO` or `ENOSPC` still fail the run.
+
 ## [0.1.0] - 2026-11-24
 
 First public release.

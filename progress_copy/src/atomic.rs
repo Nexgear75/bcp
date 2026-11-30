@@ -266,20 +266,54 @@ fn sys_rename_noreplace(_from: &CString, _to: &CString) -> io::Result<()> {
 
 // ── Durability ─────────────────────────────────────────────────────
 
+/// The filesystem cannot flush this way (smbfs, some FUSE/FAT mounts):
+/// `ENOTSUP`/`EOPNOTSUPP`, `EINVAL` or `ENOTTY`. Real I/O failures such as
+/// `EIO` or `ENOSPC` are not in this set and must still be reported.
+pub fn is_flush_unsupported(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(c) if c == libc::ENOTSUP
+        || c == libc::EOPNOTSUPP
+        || c == libc::EINVAL
+        || c == libc::ENOTTY)
+}
+
+/// Treat "this filesystem can't flush that way" as done; keep every other error.
+fn tolerate_unsupported(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if is_flush_unsupported(&e) => Ok(()),
+        r => r,
+    }
+}
+
+/// Plain `fsync(2)`. Unlike `File::sync_all`, which on macOS is `F_FULLFSYNC`.
+fn plain_fsync(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// `fsync`, ignoring filesystems that refuse it (see [`is_flush_unsupported`]).
+fn fsync_tolerant(file: &File) -> io::Result<()> {
+    tolerate_unsupported(plain_fsync(file))
+}
+
 /// Flush a file's data to stable storage.
 ///
 /// macOS: `fcntl(F_FULLFSYNC)` — plain `fsync` only reaches the drive cache.
-/// Linux: `fsync`.
+/// If the filesystem refuses it (SMB, FAT…), fall back to `fsync`; if that is
+/// refused too, the filesystem offers nothing stronger and we carry on.
+/// Linux: `fsync`, with the same tolerance.
 ///
 /// # Errors
-/// Any flush error.
+/// Any flush error other than "not supported".
 #[cfg(target_os = "macos")]
 pub fn sync_file(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
     if rc == -1 {
-        // Some filesystems (SMB, FAT) don't support F_FULLFSYNC.
-        return file.sync_all();
+        let e = io::Error::last_os_error();
+        if !is_flush_unsupported(&e) {
+            return Err(e);
+        }
+        return fsync_tolerant(file);
     }
     Ok(())
 }
@@ -287,10 +321,10 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 /// See the macOS variant.
 ///
 /// # Errors
-/// Any flush error.
+/// Any flush error other than "not supported".
 #[cfg(not(target_os = "macos"))]
 pub fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()
+    tolerate_unsupported(file.sync_all())
 }
 
 /// `fsync` a directory so the names created in it are durable.
@@ -301,7 +335,7 @@ pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     let d = File::open(dir)?;
     match d.sync_all() {
         // Some filesystems refuse fsync on directories; nothing more to do.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::EBADF)) => Ok(()),
+        Err(e) if is_flush_unsupported(&e) || e.raw_os_error() == Some(libc::EBADF) => Ok(()),
         r => r,
     }
 }
@@ -311,10 +345,11 @@ pub fn fsync_dir(dir: &Path) -> io::Result<()> {
 /// Linux: one `syncfs`. macOS: `fsync` every written file in parallel at
 /// the end (by then the kernel has already written most pages, so this is
 /// cheap — measured faster than fsyncing inside the workers), then a single
-/// `F_FULLFSYNC` to flush the drive cache.
+/// `F_FULLFSYNC` to flush the drive cache. Filesystems that refuse a flush
+/// (see [`is_flush_unsupported`]) are not treated as failures.
 ///
 /// # Errors
-/// The first flush error.
+/// The first flush error other than "not supported".
 pub fn sync_filesystem(dir: &Path, written: &[PathBuf]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -323,7 +358,7 @@ pub fn sync_filesystem(dir: &Path, written: &[PathBuf]) -> io::Result<()> {
         let d = File::open(dir)?;
         let rc = unsafe { libc::syncfs(d.as_raw_fd()) };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            return tolerate_unsupported(Err(io::Error::last_os_error()));
         }
         Ok(())
     }
@@ -332,7 +367,7 @@ pub fn sync_filesystem(dir: &Path, written: &[PathBuf]) -> io::Result<()> {
         use rayon::prelude::*;
         let unopenable = AtomicBool::new(false);
         written.par_iter().try_for_each(|p| match File::open(p) {
-            Ok(f) => f.sync_all(),
+            Ok(f) => fsync_tolerant(&f),
             Err(_) => {
                 // e.g. mode 000: can't reopen it to fsync.
                 unopenable.store(true, Ordering::Relaxed);
@@ -450,6 +485,37 @@ mod tests {
         assert!(p.exists());
         assert_eq!(cleanup_matching(|q| q.starts_with(dir.path())), 1);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn flush_unsupported_errors_are_tolerated() {
+        for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(is_flush_unsupported(&e), "{code} should be tolerated");
+            assert!(tolerate_unsupported(Err(e)).is_ok());
+        }
+    }
+
+    #[test]
+    fn real_flush_errors_still_fail() {
+        for code in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EROFS, libc::EDQUOT] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(!is_flush_unsupported(&e), "{code} must not be tolerated");
+            assert_eq!(tolerate_unsupported(Err(e)).unwrap_err().raw_os_error(), Some(code));
+        }
+        assert!(!is_flush_unsupported(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn sync_helpers_succeed_on_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        std::fs::write(&p, b"data").unwrap();
+        let f = File::open(&p).unwrap();
+        sync_file(&f).unwrap();
+        fsync_tolerant(&f).unwrap();
+        sync_filesystem(dir.path(), &[p]).unwrap();
+        fsync_dir(dir.path()).unwrap();
     }
 
     #[test]
