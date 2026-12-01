@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
 ### Fixed
 - Copying or moving to a macOS SMB share (`smbfs`) no longer ends with
   `cannot flush data to disk: Operation not supported (os error 45)` and exit code 1.
@@ -33,5 +35,6 @@ First public release.
 - Prebuilt binaries for macOS (arm64, x86_64) and Linux (static musl, x86_64, aarch64),
   Homebrew tap and install script.
 
-[Unreleased]: https://github.com/Nexgear75/bcp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Nexgear75/bcp/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Nexgear75/bcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Nexgear75/bcp/releases/tag/v0.1.0
