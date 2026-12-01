@@ -49,8 +49,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest, run: true }
-          - { target: x86_64-apple-darwin, os: macos-latest, run: false }
+          # Both macOS targets on the Intel image: arm64 runners are often out of
+          # capacity (jobs cancelled after 15 min in queue). arm64 is cross-compiled.
+          - { target: aarch64-apple-darwin, os: macos-15-intel, run: false }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, run: true }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, run: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, run: true }
     runs-on: ${{ matrix.os }}
