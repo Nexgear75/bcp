@@ -285,12 +285,14 @@ fn tolerate_unsupported(r: io::Result<()>) -> io::Result<()> {
 }
 
 /// Plain `fsync(2)`. Unlike `File::sync_all`, which on macOS is `F_FULLFSYNC`.
+#[cfg(any(not(target_os = "linux"), test))]
 fn plain_fsync(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     if unsafe { libc::fsync(file.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// `fsync`, ignoring filesystems that refuse it (see [`is_flush_unsupported`]).
+#[cfg(any(not(target_os = "linux"), test))]
 fn fsync_tolerant(file: &File) -> io::Result<()> {
     tolerate_unsupported(plain_fsync(file))
 }
